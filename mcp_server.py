@@ -1,0 +1,251 @@
+"""Read-only MCP server for Philadelphia L&I and related public data."""
+
+from __future__ import annotations
+
+import json
+import os
+import asyncio
+import re
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+from bs4 import BeautifulSoup
+from mcp.server.fastmcp import FastMCP
+
+
+mcp = FastMCP("Philadelphia Tenant Power Tool")
+
+_CARTO_SQL = "https://phl.carto.com/api/v2/sql"
+_MAX_LIMIT = 500
+_ATLAS_URL = "https://atlas.phila.gov"
+
+# Carto table names used by the City API Explorer. They can be overridden if
+# the City renames a table without requiring a code change.
+CARTO_TABLES = {
+    "complaints": os.getenv("PHL_CARTO_COMPLAINTS_TABLE", "complaints"),
+    "violations": os.getenv("PHL_CARTO_VIOLATIONS_TABLE", "li_violations"),
+    "imm_dang": os.getenv("PHL_CARTO_IMM_DANG_TABLE", "imm_dang"),
+    "unsafe": os.getenv("PHL_CARTO_UNSAFE_TABLE", "unsafe"),
+    "case_investigations": os.getenv("PHL_CARTO_CASE_INVESTIGATIONS_TABLE", "case_investigations"),
+    "appeals": os.getenv("PHL_CARTO_APPEALS_TABLE", "appeals"),
+    "court_appeals": os.getenv("PHL_CARTO_COURT_APPEALS_TABLE", "court_appeals"),
+    "board_decisions": os.getenv("PHL_CARTO_BOARD_DECISIONS_TABLE", "board_decisions"),
+}
+
+ARCGIS_LAYERS = {
+    "violation_definitions": "https://services.arcgis.com/fLeGjb7u4uXqeF9q/ArcGIS/rest/services/VIOLATION_DEFINITION/FeatureServer/0/query",
+    "building_certificates": "https://services.arcgis.com/fLeGjb7u4uXqeF9q/arcgis/rest/services/BUILDING_CERT_SUMMARY/FeatureServer/0/query",
+}
+
+
+def _limit(value: int) -> int:
+    return max(1, min(int(value), _MAX_LIMIT))
+
+
+async def _get_json(url: str, params: dict[str, Any]) -> dict[str, Any]:
+    timeout = httpx.Timeout(30.0, connect=10.0)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        response = await client.get(url, params=params)
+        response.raise_for_status()
+        data = response.json()
+    if not isinstance(data, dict):
+        raise ValueError("The upstream API returned a non-object JSON response")
+    return data
+
+
+async def _carto(sql: str) -> dict[str, Any]:
+    return await _get_json(_CARTO_SQL, {"q": sql})
+
+
+@mcp.tool()
+async def search_atlas(address: str) -> dict[str, Any]:
+    """Search the public data services used for Atlas's L&I records.
+
+    This is intentionally API-first.  Atlas is a JavaScript application and
+    rendering its page in a headless browser is unreliable on hosted servers;
+    the underlying Carto and ArcGIS services provide structured records.
+    """
+    address = address.strip()
+    if not address:
+        raise ValueError("Address is required")
+    normalized = " ".join(address.upper().split())
+
+    semaphore = asyncio.Semaphore(4)
+
+    async def carto_dataset(dataset: str) -> dict[str, Any]:
+        last_error = ""
+        for attempt in range(2):
+            try:
+                async with semaphore:
+                    result = await asyncio.wait_for(search_carto_address(dataset, address, 100), timeout=8)
+                return {"dataset": dataset, "rows": result.get("rows", []), "error": ""}
+            except Exception as exc:
+                last_error = str(exc)
+                if attempt == 0:
+                    await asyncio.sleep(0.25)
+        return {"dataset": dataset, "rows": [], "error": last_error}
+
+    carto_results = await asyncio.gather(*(carto_dataset(name) for name in CARTO_TABLES))
+    tables = []
+    labels = {
+        "complaints": "Complaints", "violations": "Violations",
+        "imm_dang": "Immediate Danger", "unsafe": "Unsafe Conditions",
+        "case_investigations": "Case Investigations", "appeals": "L&I Appeals",
+        "court_appeals": "Court Appeals", "board_decisions": "Board Decisions",
+    }
+    for result in carto_results:
+        if result["rows"]:
+            tables.append({"title": labels.get(result["dataset"], result["dataset"]), "dataset": result["dataset"], "rows": result["rows"]})
+    dataset_errors = {result["dataset"]: result["error"] for result in carto_results if result["error"]}
+
+    # Atlas often connects inspections and violations through a case-file ID.
+    # Use IDs found in returned appeal/investigation rows as a second search key
+    # when an address-only query does not find the related records.
+    related_ids = set()
+    for table in tables:
+        for row in table["rows"]:
+            for key, value in row.items():
+                if value and re.search(r"case|file|job", key, re.I) and re.match(r"(?:CF|CA|VI)-\d{4}-\d+", str(value), re.I):
+                    related_ids.add(str(value))
+    existing = {table["dataset"] for table in tables}
+    for dataset in ("violations", "case_investigations"):
+        if dataset in existing or not related_ids:
+            continue
+        found = []
+        async def find_case(case_id):
+            try:
+                return await asyncio.wait_for(search_carto_address(dataset, case_id, 100), timeout=4)
+            except Exception:
+                return {"rows": []}
+        case_results = await asyncio.gather(*(find_case(case_id) for case_id in related_ids))
+        for result in case_results:
+            found.extend(result.get("rows", []))
+        if found:
+            title = "Violations" if dataset == "violations" else "Inspections"
+            tables.append({"title": title, "dataset": dataset, "rows": found})
+
+    # ArcGIS certificates do not expose one consistent address field, so use
+    # the service's JSON response and apply a normalized address match locally.
+    try:
+        certs = await asyncio.wait_for(search_arcgis("building_certificates", result_record_count=500), timeout=4)
+        needle = re.sub(r"[^A-Z0-9 ]", "", normalized)
+        cert_rows = []
+        for feature in certs.get("features", []):
+            attrs = feature.get("attributes", {})
+            haystack = re.sub(r"[^A-Z0-9 ]", "", " ".join(str(v or "") for v in attrs.values()).upper())
+            if needle and needle in haystack:
+                cert_rows.append(attrs)
+        if cert_rows:
+            tables.append({"title": "Building Certifications", "dataset": "building_certificates", "rows": cert_rows})
+    except Exception:
+        pass
+
+    return {
+        "address": address,
+        "url": f"{_ATLAS_URL}/{quote(normalized, safe='')}/li",
+        "sections": {"Licenses & Inspections": {"tables": tables}},
+        "record_count": sum(len(table.get("rows", [])) for table in tables),
+        "dataset_errors": dataset_errors,
+        "source": "City Carto and ArcGIS services used by Atlas",
+    }
+
+
+def _sql_text(value: str) -> str:
+    """Escape a user-entered value for a quoted SQL literal."""
+    return value.replace("'", "''")
+
+
+@mcp.tool()
+async def search_carto_address(dataset: str, address: str, limit: int = 100) -> dict[str, Any]:
+    """Find an address anywhere in the JSON representation of Carto rows."""
+    if dataset not in CARTO_TABLES:
+        raise ValueError(f"Unknown dataset. Choose one of: {', '.join(CARTO_TABLES)}")
+    table = CARTO_TABLES[dataset]
+    cleaned = " ".join(address.strip().upper().split())
+    needle = _sql_text(cleaned)
+    parts = cleaned.split(" ", 1)
+    if table == "li_violations":
+        if re.match(r"^(?:CF|CA|VI)-\d{4}-\d+$", cleaned, re.I):
+            where = f"casenumber ILIKE '%{needle}%'"
+        else:
+            where = f"(address ILIKE '%{needle}%' OR addresskey ILIKE '%{needle}%')"
+        sql = f'''SELECT * FROM "{table}" AS t WHERE {where} LIMIT {_limit(limit)}'''
+        result = await _carto(sql)
+        return {"dataset": dataset, "rows": result.get("rows", []), "count": len(result.get("rows", []))}
+    if len(parts) == 2 and parts[0].isdigit():
+        number, street = _sql_text(parts[0]), _sql_text(parts[1])
+        where = f"(to_jsonb(t)::text ILIKE '%{needle}%' OR (to_jsonb(t)::text ILIKE '%{number}%' AND to_jsonb(t)::text ILIKE '%{street}%'))"
+    else:
+        where = f"to_jsonb(t)::text ILIKE '%{needle}%'"
+    sql = f'''SELECT * FROM "{table}" AS t WHERE {where} LIMIT {_limit(limit)}'''
+    result = await _carto(sql)
+    return {"dataset": dataset, "rows": result.get("rows", []), "count": len(result.get("rows", []))}
+
+
+@mcp.tool()
+async def search_carto(
+    dataset: str,
+    where: str = "1=1",
+    limit: int = 100,
+    offset: int = 0,
+    order_by: str = "",
+) -> dict[str, Any]:
+    """Search a Philadelphia Carto dataset. Use only trusted SQL expressions in where/order_by."""
+    if dataset not in CARTO_TABLES:
+        raise ValueError(f"Unknown dataset. Choose one of: {', '.join(CARTO_TABLES)}")
+    table = CARTO_TABLES[dataset]
+    safe_limit = _limit(limit)
+    safe_offset = max(0, int(offset))
+    order = f" ORDER BY {order_by}" if order_by else ""
+    sql = f'SELECT * FROM "{table}" WHERE {where}{order} LIMIT {safe_limit} OFFSET {safe_offset}'
+    result = await _carto(sql)
+    return {"dataset": dataset, "sql": sql, "rows": result.get("rows", []), "count": len(result.get("rows", []))}
+
+
+@mcp.tool()
+async def carto_schema(dataset: str) -> dict[str, Any]:
+    """Return columns and one sample row for a Philadelphia Carto dataset."""
+    if dataset not in CARTO_TABLES:
+        raise ValueError(f"Unknown dataset. Choose one of: {', '.join(CARTO_TABLES)}")
+    table = CARTO_TABLES[dataset]
+    result = await _carto(f'SELECT * FROM "{table}" LIMIT 1')
+    return {"dataset": dataset, "columns": result.get("fields", {}), "sample": result.get("rows", [])}
+
+
+@mcp.tool()
+async def search_arcgis(
+    dataset: str,
+    where: str = "1=1",
+    out_fields: str = "*",
+    result_offset: int = 0,
+    result_record_count: int = 100,
+    order_by_fields: str = "",
+) -> dict[str, Any]:
+    """Query one of the configured Philadelphia ArcGIS FeatureServer layers."""
+    if dataset not in ARCGIS_LAYERS:
+        raise ValueError(f"Unknown dataset. Choose one of: {', '.join(ARCGIS_LAYERS)}")
+    params = {
+        "where": where,
+        "outFields": out_fields,
+        "returnGeometry": "false",
+        "f": "json",
+        "resultOffset": max(0, int(result_offset)),
+        "resultRecordCount": _limit(result_record_count),
+    }
+    if order_by_fields:
+        params["orderByFields"] = order_by_fields
+    result = await _get_json(ARCGIS_LAYERS[dataset], params)
+    if "error" in result:
+        raise ValueError(json.dumps(result["error"]))
+    return {"dataset": dataset, "fields": result.get("fields", []), "features": result.get("features", []), "exceededTransferLimit": result.get("exceededTransferLimit", False)}
+
+
+@mcp.tool()
+async def list_datasets() -> dict[str, Any]:
+    """List all available named data sources and their upstream API families."""
+    return {"carto": list(CARTO_TABLES), "arcgis": list(ARCGIS_LAYERS)}
+
+
+if __name__ == "__main__":
+    mcp.run()
